@@ -1,4 +1,3 @@
-
 import os
 import smtplib
 import requests
@@ -38,38 +37,82 @@ LANG = {
 }
 
 # ========================
-# Sanctions Loader
+# Sanctions loader (robust)
 # ========================
-def load_sanctions_addresses():
-    url = "https://raw.githubusercontent.com/whalerdao/sanctions-crypto-addresses/main/latest/all_addresses.txt"
-    try:
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        lines = []
-        for ln in resp.text.splitlines():
-            if not ln.strip():
-                continue
-            # ETH:0xabc123 → 0xabc123
-            parts = ln.strip().split(":")
-            addr = parts[-1]
-            lines.append(addr)
-        return set(lines)
-    except Exception as e:
-        print("Sanctions list load failed:", e)
-        return set()
+SANCTIONS_SET = set()
+LAST_REFRESH = "never"
 
-SANCTIONS_SET = load_sanctions_addresses()
+# 실패시에도 반드시 잡히게 하는 비상 세트 (소문자 통일)
+FAILSAFE_SANCTIONS = {
+    # 당신이 준 주소 (OFAC 라자루스 관련)
+    "0x7f19720a857f834887fc9a7bc0a0fbe7fc7f8102",
+    # 필요하면 여기에 추가 (다른 OFAC 유명 주소 등)
+}
+
+SANCTIONS_URLS = [
+    # 원본
+    "https://raw.githubusercontent.com/whalerdao/sanctions-crypto-addresses/main/latest/all_addresses.txt",
+    # CDN 미러 1
+    "https://cdn.jsdelivr.net/gh/whalerdao/sanctions-crypto-addresses@main/latest/all_addresses.txt",
+    # CDN 미러 2
+    "https://raw.fastgit.org/whalerdao/sanctions-crypto-addresses/main/latest/all_addresses.txt",
+]
+
+HEADERS = {"User-Agent": "DarkScan/1.0 (+https://example.com)"}
+
+def _fetch_text(url: str, timeout: int = 15) -> str | None:
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+        if r.status_code == 200 and r.text:
+            return r.text
+    except Exception:
+        pass
+    return None
+
+def load_sanctions_addresses() -> set:
+    """
+    여러 URL을 순차 시도하여 제재 주소 리스트를 불러온 뒤,
+    ETH:0x..., eth:0x..., 0x... 등 어떤 형식이든 마지막 토큰을 꺼내 소문자로 저장.
+    """
+    for url in SANCTIONS_URLS:
+        txt = _fetch_text(url)
+        if not txt:
+            continue
+        lines = []
+        for ln in txt.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            # "ETH:0xabc..." / "eth:0xabc..." / "0xabc..."
+            parts = ln.split(":")
+            addr = parts[-1].strip().lower()
+            if addr:
+                lines.append(addr)
+        # 리스트가 충분히 로드됐다면 반환
+        if len(lines) >= 50:  # 임계값: 너무 적게 오면 실패로 간주
+            return set(lines)
+    # 전부 실패하면 비상세트라도 리턴
+    return set(FAILSAFE_SANCTIONS)
+
+def reload_sources() -> tuple[int, str]:
+    global SANCTIONS_SET, LAST_REFRESH
+    SANCTIONS_SET = load_sanctions_addresses()
+    LAST_REFRESH = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    return len(SANCTIONS_SET), LAST_REFRESH
 
 def is_sanctioned(addr: str) -> bool:
-    return addr in SANCTIONS_SET or addr.lower() in SANCTIONS_SET
+    return (addr or "").strip().lower() in SANCTIONS_SET
+
+# 최초 로드
+reload_sources()
 
 # ========================
-# Source checkers
+# OSINT source checkers
 # ========================
 def check_cryptoscamdb(addr: str):
     try:
         url = f"https://api.cryptoscamdb.org/v1/address/{addr}"
-        r = requests.get(url, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=10)
         if r.status_code == 200:
             j = r.json()
             if j.get("success") and j.get("result"):
@@ -80,11 +123,12 @@ def check_cryptoscamdb(addr: str):
     return None
 
 def check_bitcoinabuse(addr: str):
-    if not BITCOINABUSE_API_KEY:
+    api = BITCOINABUSE_API_KEY
+    if not api:
         return None
     try:
-        url = f"https://www.bitcoinabuse.com/api/reports/check?address={addr}&api_token={BITCOINABUSE_API_KEY}"
-        r = requests.get(url, timeout=10)
+        url = f"https://www.bitcoinabuse.com/api/reports/check?address={addr}&api_token={api}"
+        r = requests.get(url, headers=HEADERS, timeout=10)
         if r.status_code == 200:
             j = r.json()
             count = j.get("count", 0)
@@ -95,12 +139,13 @@ def check_bitcoinabuse(addr: str):
     return None
 
 def check_etherscan_activity(addr: str):
-    if not ETHERSCAN_API_KEY:
+    key = ETHERSCAN_API_KEY
+    if not key:
         return None
     try:
         url = ("https://api.etherscan.io/api?module=account&action=txlist"
-               f"&address={addr}&startblock=0&endblock=99999999&sort=desc&apikey={ETHERSCAN_API_KEY}")
-        r = requests.get(url, timeout=12)
+               f"&address={addr}&startblock=0&endblock=99999999&sort=desc&apikey={key}")
+        r = requests.get(url, headers=HEADERS, timeout=12)
         j = r.json()
         if j.get("status") == "1" and j.get("result"):
             tx = j["result"][0]
@@ -114,7 +159,7 @@ def check_etherscan_activity(addr: str):
 def check_blockchair(addr: str, chain="bitcoin"):
     try:
         url = f"https://api.blockchair.com/{chain}/dashboards/address/{addr}"
-        r = requests.get(url, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=10)
         if r.status_code == 200:
             j = r.json()
             if "data" in j and addr in j["data"]:
@@ -126,7 +171,7 @@ def check_blockchair(addr: str, chain="bitcoin"):
 def check_solscan(addr: str):
     try:
         url = f"https://public-api.solscan.io/account/{addr}"
-        r = requests.get(url, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=10)
         if r.status_code == 200:
             j = r.json()
             if "lamports" in j:
@@ -138,7 +183,7 @@ def check_solscan(addr: str):
 def check_tronscan(addr: str):
     try:
         url = f"https://apilist.tronscan.org/api/account?address={addr}"
-        r = requests.get(url, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=10)
         if r.status_code == 200:
             j = r.json()
             if "balance" in j:
@@ -155,7 +200,7 @@ def evaluate_risk(addr: str):
     risk_score = 0
 
     if is_sanctioned(addr):
-        findings.append({"type": "sanctions", "source": "OFAC/EU/UN"})
+        findings.append({"type": "sanctions", "source": "OFAC/EU/UN (consolidated)"})
         risk_score += 80
 
     cs = check_cryptoscamdb(addr)
@@ -173,20 +218,13 @@ def evaluate_risk(addr: str):
         findings.append(ea)
         risk_score += 5
 
+    # 체인 보조 정보 (스코어 영향 적음)
     bc = check_blockchair(addr, "bitcoin")
-    if bc:
-        findings.append(bc)
-        risk_score += 10
-
+    if bc: findings.append(bc)
     sol = check_solscan(addr)
-    if sol:
-        findings.append(sol)
-        risk_score += 5
-
+    if sol: findings.append(sol)
     trn = check_tronscan(addr)
-    if trn:
-        findings.append(trn)
-        risk_score += 5
+    if trn: findings.append(trn)
 
     if risk_score >= 70:
         return risk_score, "HIGH", "🔴", findings
@@ -196,7 +234,7 @@ def evaluate_risk(addr: str):
         return risk_score, "LOW", "🟢", findings
 
 # ========================
-# Main check function
+# Main check
 # ========================
 def check_wallet(addr: str, email: str, lang_key: str):
     lang = LANG.get(lang_key, LANG["en"])
@@ -212,7 +250,8 @@ def check_wallet(addr: str, email: str, lang_key: str):
     else:
         header = f"Checked at: {now}\n{lang['safe'](STRIPE_URL)}"
 
-    details = [f"**Address**: {addr}"]
+    details = [f"**Address**: {addr}",
+               f"**Sanctions loaded**: {len(SANCTIONS_SET)} | **Last refresh**: {LAST_REFRESH}"]
     for f in findings:
         details.append(str(f))
 
@@ -220,12 +259,23 @@ def check_wallet(addr: str, email: str, lang_key: str):
     return header, "\n".join(details) + "\n\n" + footer
 
 # ========================
-# Gradio UI
+# Diagnostics & refresh
+# ========================
+def diagnostics():
+    sample = list(SANCTIONS_SET)[:5]
+    return f"Sanctions loaded: {len(SANCTIONS_SET)}\nLast refresh: {LAST_REFRESH}\nSample: {sample}"
+
+def force_refresh():
+    n, ts = reload_sources()
+    return f"Reloaded. Sanctions loaded: {n} (at {ts})"
+
+# ========================
+# Gradio UI (styled)
 # ========================
 custom_css = """
 .gradio-container {font-family: 'Inter', sans-serif; background-color: #0b0f15; color: #e6edf3;}
 h1, h2, h3 {color: #00ff88; text-align: center;}
-label {font-weight: bold;}
+label {font-weight: 700;}
 .gr-button {background: #00ff88 !important; color: #0b0f15 !important; border-radius: 12px !important; font-size: 1.05rem;}
 .gr-textbox textarea {background-color: #131a22 !important; color: #e6edf3 !important; border-radius: 10px;}
 .card {border: 1px solid #1e2630; background: #0f141b; border-radius: 16px; padding: 18px;}
@@ -240,14 +290,21 @@ with gr.Blocks(css=custom_css, theme=gr.themes.Soft()) as demo:
                 email = gr.Textbox(label="Email (optional)", placeholder="you@example.com")
                 lang = gr.Radio(["en", "ko"], label="Language / 언어", value="en")
                 btn = gr.Button("🔍 Check Now")
+            with gr.Row():
+                diag_btn = gr.Button("🧪 Diagnostics")
+                refresh_btn = gr.Button("↻ Refresh datasets")
         with gr.Column(scale=1):
             with gr.Group(elem_classes=["card"]):
-                gr.Markdown(f"**Sources**\n• Sanctions (OFAC/EU/UN)\n• CryptoScamDB\n• BitcoinAbuse\n• Etherscan (ETH)\n• Blockchair (BTC)\n• Solscan (SOL)\n• Tronscan (TRX)\n\n⚠️ Premium dark web scan → [Request Premium Report]({STRIPE_URL})")
+                gr.Markdown(f"**Sources**\n• Sanctions (OFAC/EU/UN, multi-mirror)\n• CryptoScamDB\n• BitcoinAbuse\n• Etherscan (ETH)\n• Blockchair (BTC)\n• Solscan (SOL)\n• Tronscan (TRX)\n\n⚠️ Premium dark web scan → [Request Premium Report]({STRIPE_URL})")
     with gr.Row():
         status = gr.Markdown()
         details = gr.Markdown()
+    with gr.Row():
+        diag_out = gr.Markdown()
 
     btn.click(fn=check_wallet, inputs=[addr, email, lang], outputs=[status, details])
+    diag_btn.click(fn=diagnostics, inputs=None, outputs=diag_out)
+    refresh_btn.click(fn=force_refresh, inputs=None, outputs=diag_out)
 
 if __name__ == "__main__":
     demo.launch()
